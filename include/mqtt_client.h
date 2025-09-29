@@ -386,6 +386,18 @@ typedef struct topic_t {
     int qos; /*!< Max QoS level of the subscription */
 } esp_mqtt_topic_t;
 
+#ifdef MQTT_SINGLE_THREAD
+/**
+ * Step the MQTT client once in single-thread mode.
+ * Runs a small slice of the internal processing synchronously.
+ *
+ * @param client MQTT client handle
+ * @param read_poll_timeout_ms Max poll/read timeout for this step
+ * @return >=0 on progress; <0 on error
+ */
+int esp_mqtt_client_fuzz_step(esp_mqtt_client_handle_t client, int read_poll_timeout_ms);
+#endif
+
 /**
  * @brief Creates *MQTT* client handle based on the configuration
  *

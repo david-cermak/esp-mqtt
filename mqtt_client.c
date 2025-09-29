@@ -39,6 +39,58 @@ static int mqtt_message_receive(esp_mqtt_client_handle_t client, int read_poll_t
 static void esp_mqtt_client_dispatch_transport_error(esp_mqtt_client_handle_t client);
 static esp_err_t send_disconnect_msg(esp_mqtt_client_handle_t client);
 
+#ifdef MQTT_SINGLE_THREAD
+int esp_mqtt_client_fuzz_step(esp_mqtt_client_handle_t client, int read_poll_timeout_ms)
+{
+    if (!client) {
+        return -1;
+    }
+
+    // Ensure a transport is selected in single-thread mode
+    if (client->transport == NULL) {
+        if (client->config->transport) {
+            client->transport = client->config->transport;
+        } else if (client->config->scheme) {
+            if (client->transport_list == NULL) {
+                client->transport_list = esp_transport_list_init();
+            }
+            client->transport = esp_transport_list_get_transport(client->transport_list, client->config->scheme);
+        }
+    }
+
+    // Initial connect if needed
+    if (client->state == MQTT_STATE_INIT || client->state == MQTT_STATE_DISCONNECTED) {
+        if (client->transport) {
+            // Ensure underlying transport is marked connected in single-thread tests
+            (void)esp_transport_connect(client->transport, client->config->host ? client->config->host : "fuzz", client->config->port, client->config->network_timeout_ms);
+            esp_err_t c = esp_mqtt_connect(client, client->config->network_timeout_ms);
+            if (c != ESP_OK) {
+                // Keep trying in next step; return 0 to indicate no progress
+                return 0;
+            }
+            client->state = MQTT_STATE_CONNECTED;
+        } else {
+            return -1;
+        }
+    }
+
+    // Process incoming data once
+    if (client->state == MQTT_STATE_CONNECTED && client->transport) {
+        int recvd = mqtt_message_receive(client, read_poll_timeout_ms);
+        if (recvd < 0) {
+            // Error or EOF closes connection
+            esp_transport_close(client->transport);
+            client->state = MQTT_STATE_DISCONNECTED;
+            return -1;
+        }
+        // Dispatch pending events (non-blocking)
+        (void)esp_event_loop_run(client->config->event_loop_handle, 0);
+        return recvd;
+    }
+    return 0;
+}
+#endif
+
 /**
  * @brief Processes error reported from transport layer (considering the message read status)
  *
@@ -776,11 +828,16 @@ static esp_err_t esp_mqtt_connect(esp_mqtt_client_handle_t client, int timeout_m
     client->mqtt_state.in_buffer_read_len = 0;
     client->mqtt_state.message_length = 0;
 
-    /* wait configured network timeout for broker connection response */
+    /* wait for broker connection response */
+#ifdef MQTT_SINGLE_THREAD
+    /* In single-thread mode, avoid blocking loops; run one non-blocking poll */
+    read_len = mqtt_message_receive(client, 0);
+#else
     uint64_t connack_recv_started = platform_tick_get_ms();
     do {
         read_len = mqtt_message_receive(client, client->config->network_timeout_ms);
     } while (read_len == 0 && platform_tick_get_ms() - connack_recv_started < client->config->network_timeout_ms);
+#endif
 
     if (read_len <= 0) {
         ESP_LOGE(TAG, "%s: mqtt_message_receive() returned %d", __func__, read_len);
@@ -803,6 +860,9 @@ static esp_err_t esp_mqtt_connect(esp_mqtt_client_handle_t client, int timeout_m
         connect_rsp_code = mqtt_get_connect_return_code(client->mqtt_state.in_buffer);
         if (connect_rsp_code == MQTT_CONNECTION_ACCEPTED) {
             ESP_LOGD(TAG, "Connected");
+#ifdef MQTT_SINGLE_THREAD
+            fprintf(stderr, "[DBG] MQTT client connected (CONNACK accepted)\n");
+#endif
             return ESP_OK;
         }
         switch (connect_rsp_code) {
@@ -1255,7 +1315,7 @@ static int mqtt_message_receive(esp_mqtt_client_handle_t client, int read_poll_t
          */
         read_len = esp_transport_read(t, (char *)buf, 1, read_poll_timeout_ms);
         if (read_len <= 0) {
-            return esp_mqtt_handle_transport_read_error(read_len, client, false);
+            return esp_mqtt_handle_transport_read_error(esp_transport_get_errno(t), client, false);
         }
         ESP_LOGD(TAG, "%s: first byte: 0x%x", __func__, *buf);
         /*
@@ -1281,7 +1341,7 @@ static int mqtt_message_receive(esp_mqtt_client_handle_t client, int read_poll_t
              */
             read_len = esp_transport_read(t, (char *)buf, 1, read_poll_timeout_ms);
             if (read_len <= 0) {
-                return esp_mqtt_handle_transport_read_error(read_len, client, true);
+                return esp_mqtt_handle_transport_read_error(esp_transport_get_errno(t), client, true);
             }
             ESP_LOGD(TAG, "%s: read \"remaining length\" byte: 0x%x", __func__, *buf);
             buf++;
@@ -1302,7 +1362,7 @@ static int mqtt_message_receive(esp_mqtt_client_handle_t client, int read_poll_t
                 read_len = esp_transport_read(t, (char *)buf, client->mqtt_state.in_buffer_read_len - fixed_header_len + 2, read_poll_timeout_ms);
                 ESP_LOGD(TAG, "%s: read_len=%d", __func__, read_len);
                 if (read_len <= 0) {
-                    return esp_mqtt_handle_transport_read_error(read_len, client, true);
+                    return esp_mqtt_handle_transport_read_error(esp_transport_get_errno(t), client, true);
                 }
                 client->mqtt_state.in_buffer_read_len += read_len;
                 buf += read_len;
@@ -1333,7 +1393,7 @@ static int mqtt_message_receive(esp_mqtt_client_handle_t client, int read_poll_t
         read_len = esp_transport_read(t, (char *)buf, total_len - client->mqtt_state.in_buffer_read_len, read_poll_timeout_ms);
         ESP_LOGD(TAG, "%s: read_len=%d", __func__, read_len);
         if (read_len <= 0) {
-            return esp_mqtt_handle_transport_read_error(read_len, client, true);
+            return esp_mqtt_handle_transport_read_error(esp_transport_get_errno(t), client, true);
         }
         client->mqtt_state.in_buffer_read_len += read_len;
         if (client->mqtt_state.in_buffer_read_len < total_len) {

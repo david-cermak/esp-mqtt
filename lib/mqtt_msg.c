@@ -29,6 +29,7 @@
 *
 */
 #include <string.h>
+#include <stdlib.h>
 #include "mqtt_client.h"
 #include "mqtt_msg.h"
 #include "mqtt_config.h"
